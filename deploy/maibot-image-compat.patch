@@ -1,0 +1,160 @@
+diff --git a/src/common/utils/image_path.py b/src/common/utils/image_path.py
+index 2a0e049..2087e59 100644
+--- a/src/common/utils/image_path.py
++++ b/src/common/utils/image_path.py
+@@ -7,31 +7,34 @@ PROJECT_ROOT = get_instance_root()
+ 
+ 
+ class StoredImagePathError(ValueError):
+-    """图片存储路径不在项目目录内。"""
++    """图片存储路径不在项目或项目数据目录内。"""
+ 
+ 
+ def resolve_stored_image_path(stored_path: str | Path) -> Path:
+-    """将数据库中的图片路径解析为项目内的真实路径。"""
++    """解析项目内路径，允许 data 目录软链接到持久化存储。"""
+     if not str(stored_path).strip():
+         raise StoredImagePathError("图片路径不能为空")
+     path = Path(stored_path)
+     resolved_path = path.resolve() if path.is_absolute() else (PROJECT_ROOT / path).resolve()
+-    try:
+-        resolved_path.relative_to(PROJECT_ROOT)
+-    except ValueError as exc:
+-        raise StoredImagePathError(f"图片路径不在项目目录内: {stored_path}") from exc
++    if not resolved_path.is_relative_to(PROJECT_ROOT) and not resolved_path.is_relative_to(
++        (PROJECT_ROOT / "data").resolve()
++    ):
++        raise StoredImagePathError(f"图片路径不在项目或数据目录内: {stored_path}")
+     return resolved_path
+ 
+ 
+ def serialize_stored_image_path(file_path: str | Path) -> str:
+-    """将项目内图片路径序列化为相对项目根目录的存储路径。"""
++    """序列化为逻辑项目相对路径，不将持久化目录的绝对路径写入数据库。"""
+     if not str(file_path).strip():
+         raise StoredImagePathError("图片路径不能为空")
+     resolved_path = Path(file_path).resolve()
++    data_root = (PROJECT_ROOT / "data").resolve()
++    if resolved_path.is_relative_to(data_root):
++        return (Path("data") / resolved_path.relative_to(data_root)).as_posix()
+     try:
+         return resolved_path.relative_to(PROJECT_ROOT).as_posix()
+     except ValueError as exc:
+-        raise StoredImagePathError(f"图片路径不在项目目录内: {file_path}") from exc
++        raise StoredImagePathError(f"图片路径不在项目或数据目录内: {file_path}") from exc
+ 
+ 
+ def stored_image_paths_equal(left: str | Path, right: str | Path) -> bool:
+diff --git a/src/common/utils/utils_image.py b/src/common/utils/utils_image.py
+index 8084a9d..ad52025 100644
+--- a/src/common/utils/utils_image.py
++++ b/src/common/utils/utils_image.py
+@@ -97,26 +97,23 @@ class ImageUtils:
+             # --- 流式迭代并选择帧（避免一次性加载所有帧） ---
+             selected_frames: list[PILImage.Image] = []
+             last_selected_frame_np = None
+-            frame_index = 0
++            comparison_size = gif_image.size
+ 
+             for frame in ImageSequence.Iterator(gif_image):
+                 # 确保是RGB格式方便比较
+                 frame_rgb = frame.convert("RGB")
+-                frame_np = np.array(frame_rgb, dtype=np.float32)
+-
+-                if frame_index == 0:
++                # GIF 解码时画布可能随帧扩展，比较前统一尺寸。
++                if frame_rgb.size != comparison_size:
++                    frame_rgb = frame_rgb.resize(comparison_size, PILImage.Resampling.LANCZOS)
++                frame_np = np.asarray(frame_rgb, dtype=np.float32)
++                # 计算和上一张选中帧的差异（均方误差 MSE）。
++                if last_selected_frame_np is None or np.mean(
++                    (frame_np - last_selected_frame_np) ** 2, dtype=np.float64
++                ) > similarity_threshold:
+                     selected_frames.append(frame_rgb.copy())
+                     last_selected_frame_np = frame_np
+-                else:
+-                    # 计算和上一张选中帧的差异（均方误差 MSE）
+-                    mse = np.mean((frame_np - last_selected_frame_np) ** 2, dtype=np.float64)
+-                    # logger.debug(f"帧 {frame_index} 与上一选中帧的 MSE: {mse}")
+-                    if mse > similarity_threshold:
+-                        selected_frames.append(frame_rgb.copy())
+-                        last_selected_frame_np = frame_np
+-                        if len(selected_frames) >= max_frames:
+-                            break
+-                frame_index += 1
++                    if len(selected_frames) >= max_frames:
++                        break
+ 
+         if not selected_frames:
+             logger.error("未能抽取到任何有效帧")
+diff --git a/src/services/image_path_maintenance_service.py b/src/services/image_path_maintenance_service.py
+index 7bc9937..fd6301f 100644
+--- a/src/services/image_path_maintenance_service.py
++++ b/src/services/image_path_maintenance_service.py
+@@ -4,7 +4,6 @@ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ from json import dumps, loads
+-from pathlib import Path
+ from typing import Any
+ 
+ from rich.console import Console
+@@ -24,7 +23,7 @@ import asyncio
+ 
+ from src.common.database.database import get_db_session
+ from src.common.logger import get_logger
+-from src.common.utils.image_path import PROJECT_ROOT, serialize_stored_image_path
++from src.common.utils.image_path import StoredImagePathError, resolve_stored_image_path, serialize_stored_image_path
+ 
+ logger = get_logger("image_path_maintenance_service")
+ 
+@@ -188,9 +187,7 @@ def _save_state(
+ 
+ 
+ def _images_table_exists(session: Any) -> bool:
+-    row = session.exec(
+-        text("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'images'")
+-    ).first()
++    row = session.exec(text("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'images'")).first()
+     return row is not None
+ 
+ 
+@@ -227,13 +224,11 @@ def _count_remaining_image_path_rows(session: Any, cursor_id: int) -> int:
+ 
+ 
+ def _normalize_stored_image_path(raw_path: str) -> str | None:
+-    path = Path(raw_path)
+-    resolved_path = path.resolve() if path.is_absolute() else (PROJECT_ROOT / path).resolve()
++    """使用与图片读写一致的边界，保留合法的持久化数据记录。"""
+     try:
+-        resolved_path.relative_to(PROJECT_ROOT)
+-    except ValueError:
++        return serialize_stored_image_path(resolve_stored_image_path(raw_path))
++    except StoredImagePathError:
+         return None
+-    return serialize_stored_image_path(resolved_path)
+ 
+ 
+ def _mark_done(session: Any, state: ImagePathMaintenanceState) -> ImagePathMaintenanceState:
+@@ -421,9 +416,7 @@ async def run_image_path_maintenance_background() -> None:
+                 if remaining_records == 0:
+                     progress.update(task_id, completed=1)
+                 total_skipped = (
+-                    result.total_scanned_records
+-                    - result.total_converted_records
+-                    - result.total_discarded_records
++                    result.total_scanned_records - result.total_converted_records - result.total_discarded_records
+                 )
+                 logger.info(
+                     "图片路径规整一次性维护完成："
+@@ -440,9 +433,7 @@ async def run_image_path_maintenance_background() -> None:
+             progress.update(task_id, advance=result.scanned_records)
+             if result.total_scanned_records % _PROGRESS_LOG_INTERVAL < result.scanned_records:
+                 total_skipped = (
+-                    result.total_scanned_records
+-                    - result.total_converted_records
+-                    - result.total_discarded_records
++                    result.total_scanned_records - result.total_converted_records - result.total_discarded_records
+                 )
+                 logger.info(
+                     "图片路径规整进行中："

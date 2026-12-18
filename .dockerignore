@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!deploy/
+!deploy/*.py
+!deploy/*.patch
+!deploy/*.conf
+!deploy/maibot.uv.lock
+!deploy/maibot-prompt-baseline.json
+!tests/
+!tests/*.py

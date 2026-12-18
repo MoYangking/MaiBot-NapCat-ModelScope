@@ -1,0 +1,14 @@
+.env
+.env.*
+__pycache__/
+*.pyc
+*.log
+.r2sync/
+.migration/
+*.sqlite3*
+*.db
+*.pem
+*.key
+live/
+snapshots-v2/
+.venv/
